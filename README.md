@@ -1,6 +1,6 @@
 # Python 大模型应用笔试代码速查
 
-按题目里的关键词找对应实现。每节给出思路、要写的 Python 函数和可运行示例。示例来自公开资料，使用虚构的 FAQ 和日历数据。考试中能否打开自己的公开仓库、参考或复制预写代码，请以主办方的明确许可为准。
+按题目里的关键词找对应实现。每节给出思路、要写的 Python 函数和可运行示例。示例来自公开资料，使用虚构的 FAQ 和日历数据。
 
 | 看到什么题 | 用什么知识点 | 先打开哪段代码 |
 | --- | --- | --- |
@@ -11,6 +11,11 @@
 | 自然语言要变成意图、名称、日期和时长 | Structured Outputs、Pydantic、缺失字段追问 | [C 日程助手与业务校验](#c-日程助手与业务校验) · [parse_request](examples/calendar_cli.py#L35) |
 | 时间过去了、约重了、恰好接上一场会议 | 时区、UTC、半开区间、先校验再写 | [resolve_local](examples/calendar_cli.py#L73) · [build_event](examples/calendar_cli.py#L97) · [apply_draft](examples/calendar_cli.py#L181) |
 | 只显示空闲时间，或总结今天的会议 | 工作时间差集、15 分钟缓冲、按本地日期读日历 | [available_slots](examples/calendar_cli.py#L127) · [describe_events](examples/calendar_cli.py#L194) |
+| 把客服请求分类，再查订单、算价格或追问 | 结构化抽取、意图路由、SQL 参数绑定、`Decimal` | [D 客服分类查单与报价](#d-客服分类查单与报价) · [route_request](examples/service_workflow.py#L92) |
+| 第二轮只回复「3 个」，怎么保留之前的服务类型 | 多轮状态、同意图下合并缺失字段 | [merge_turn](examples/service_workflow.py#L65) |
+| 读取 Markdown 或文本做检索，比较不同切块规则 | 滑窗切块、来源去重、Hit Rate、Recall、MRR | [E 文档切块与检索评估](#e-文档切块与检索评估) · [chunk_text](examples/document_search.py#L31) · [measure](examples/document_search.py#L77) |
+| 批量调用模型，一个请求失败也要保留其他结果 | 并发、按原顺序组装、逐条错误、有限重试 | [F 批量调用与故障处理](#f-批量调用与故障处理) · [process_batch](examples/batch_records.py#L57) · [call_with_retry](examples/batch_records.py#L25) |
+| 用户确认后才能写入，重复提交只能记一笔 | 状态机、幂等键、唯一约束、事务 | [G 确认后写入与幂等](#g-确认后写入与幂等) · [prepare_action](examples/action_queue.py#L47) · [transition_action](examples/action_queue.py#L67) |
 | 没有 API key，或只想先验证业务逻辑 | 假模型、临时 JSON、断言接口和结果 | [运行和自测](#运行和自测) · [测试入口](tests/test_examples.py#L17) |
 
 ## A 固定 RAG 与接手已有代码
@@ -90,9 +95,96 @@ python -B -m examples.calendar_cli --file calendar-demo.json --draft-json '{"int
 
 公开原题还包含 Google Calendar、网页和 Telegram 接入。替换存储时，复用本例里的字段抽取、时间换算和规则校验。[Studio65 原题](https://github.com/Studio65-AI/interview-assignment) · [OpenAI Structured Outputs](https://developers.openai.com/api/docs/guides/structured-outputs)
 
+## D 客服分类查单与报价
+
+**题目**　用户会问「帮我查 ORD-001」或「翻译服务多少钱」。第一题抽取 `intent / order_id / service / units`。第二题按类型查单、算价，缺信息时追问。
+
+**怎么想**　把模型输出变成一个 `Request` 对象。讲清楚哪些值来自用户，哪些值来自应用。账户身份由程序提供，单价来自规则表，算价用 `Decimal`。同一意图追问时保留已填字段，用户切换任务时重新开始。
+
+**怎么写**
+
+1. 用 [parse_turn](examples/service_workflow.py#L36) 输出固定字段，缺失值用 `None`。第二轮传入当前 pending 对象和新用户消息。
+2. [merge_turn](examples/service_workflow.py#L65) 只在相同意图下合并，例如第一轮已确定 `service="translation"`，第二轮只填 `units=3`。显式修改的值优先。
+3. 用 [route_request](examples/service_workflow.py#L92) 把订单、报价、需澄清分开。[find_order](examples/service_workflow.py#L77) 用 `WHERE id = ? AND customer_id = ?` 匹配当前账户。[quote_amount](examples/service_workflow.py#L86) 验证数量后用固定单价计算。
+4. 测试时固定单价、数据库和当前账户，覆盖缺数量、他人订单、重复补字段、切换意图。
+
+```powershell
+python -B -m examples.service_workflow
+python -B -m examples.service_workflow '我想了解翻译服务报价' --follow-up '3 个' --model MODEL_ID
+```
+
+离线例子先追问数量，补上 `3` 后返回 `USD 120.00`，再展示一条属于当前账户的订单状态。[Python sqlite3](https://docs.python.org/3/library/sqlite3.html#how-to-use-placeholders-to-bind-values-in-sql-queries) · [Python decimal](https://docs.python.org/3/library/decimal.html)
+
+## E 文档切块与检索评估
+
+**题目**　第一题把多个 `.md` 或 `.txt` 文件切成带出处的片段。第二题做 Top-k 查询，并评估哪个切块或检索配置更好。
+
+**怎么想**　先约定 `Chunk(source, offset, text)`。`source` 是相对路径，`offset` 是解码后原文的字符位置。保留源文档 ID，就能在第二题做引用和按来源统计命中。多个片段来自同一文件时，先去重再取 k 个来源。
+
+**怎么写**
+
+1. 用 [read_documents](examples/document_search.py#L46) 导入本地文件，[chunk_text](examples/document_search.py#L31) 用固定长窗口和重叠切分。步长是 `size - overlap`。写入搜索索引时保留每块 ID 和来源。
+2. 用 [rank_sources](examples/document_search.py#L57) 复用 A 节关键词搜索。相同源文件只保留排名最前的片段。
+3. [read_eval_cases](examples/document_search.py#L116) 读取题目和标注来源，[measure](examples/document_search.py#L77) 对齐搜索返回值。Hit Rate 看前 k 个有没有至少一个命中。Recall 看命中的标注来源比例。MRR 看第一个相关来源的名次倒数。
+4. 给无答案题用空数组标注。无答案单独看返回空结果的比例。比较不同切块配置时固定题目、标签和 k 值。
+
+```powershell
+python -B -m examples.document_search
+python -B -m examples.document_search --docs ./knowledge --query '如何取消预约' --eval-file ./labels.json --top-k 3
+```
+
+自定义标注样例。文件路径相对于 `--docs`。
+
+```json
+[
+  {"question": "如何取消预约", "relevant_sources": ["policies/booking.md"]},
+  {"question": "有无人机租赁吗", "relevant_sources": []}
+]
+```
+
+本例用字符切块和内存关键词搜索。题目若提供 embedding 或已有索引，保留 `Chunk` 和评估接口，替换检索实现。[Zoomcamp 第一课切块作业](https://github.com/DataTalksClub/llm-zoomcamp/blob/main/cohorts/2026/homework/01-agentic-rag/homework.md) · [Zoomcamp 检索评估](https://github.com/DataTalksClub/llm-zoomcamp/tree/main/04-evaluation)
+
+## F 批量调用与故障处理
+
+**题目**　第一题对一条文本输出分类与摘要。第二题处理一批文本，保留输入顺序，单条超时或格式错误时仍返回其他结果。
+
+**怎么想**　先写 `summarize(text)`，再写批量驱动。驱动持有输入下标、并发数和错误格式。暂时性错误才重试，语义不合格、模型没有结构化结果、认证失败或额度用尽都应在当前记录上结束。
+
+**怎么写**
+
+1. [make_summarizer](examples/batch_records.py#L81) 用 Pydantic 定义 `category / summary`，SDK 返回对象后做完成状态检查。
+2. [process_batch](examples/batch_records.py#L57) 用 `ThreadPoolExecutor(max_workers=...)` 做有限并发，`executor.map` 按输入顺序产出结果。每条包成 `index / value / error`。
+3. [is_retryable_openai](examples/batch_records.py#L45) 区分连接失败、暂时限流和配额用尽。[call_with_retry](examples/batch_records.py#L25) 使用有限次数的指数退避和随机抖动。示例由应用管理重试，所以客户端配置 `max_retries=0`。
+4. 并发数控制同时执行的请求。若题目给每分钟请求或 token 额度，另加限流。当前工作是读取和摘要，涉及外部写入时用 G 节做幂等。
+
+```powershell
+python -B -m examples.batch_records
+python -B -m examples.batch_records --file ./records.json --workers 3 --model MODEL_ID
+```
+
+`records.json` 是字符串数组，例如 `["Where is my receipt?","", "Booking confirmed."]`。离线演示中空记录报错，其他记录照常返回。[OpenAI Rate Limits](https://developers.openai.com/api/docs/guides/rate-limits)
+
+## G 确认后写入与幂等
+
+**题目**　第一题读用户需求并生成操作预览。第二题收到明确确认后更新记录。用户双击确认，或者超时后用同一个请求 ID 再试，也只处理一次。
+
+**怎么想**　用 `(customer_id, request_id)` 标识一次操作。发出预览时固定参数。确认或取消只允许从 `pending` 迁移。同一个请求 ID 重试时，返回已知结果。参数改了就用新的请求 ID 重新预览。
+
+**怎么写**
+
+1. [initialize](examples/action_queue.py#L22) 用复合主键约束同一账户下的请求 ID 唯一。[prepare_action](examples/action_queue.py#L47) 在事务内创建预览，或者读回已存在的记录，再核对参数是否相同。
+2. [transition_action](examples/action_queue.py#L67) 用 `UPDATE ... WHERE state = 'pending'` 原子地更新。重复确认读回同一条 `confirmed` 记录。另一账户找不到这笔请求，已取消的请求不进入已确认状态。
+3. 模型可以提供操作草稿，确认由应用接收实际的用户动作。示例只更新本地 SQLite 事务。如果确认还要发外部请求，让该请求也带幂等键，并保存执行结果以便超时后查状态。
+
+```powershell
+python -B -m examples.action_queue
+```
+
+离线示例先输出 `pending`，再输出 `confirmed`，第二次确认得到同一条结果。可加 `--db ./actions-demo.sqlite` 把记录保存在本地。
+
 ## 运行和自测
 
-代码使用 Python 3.10+。在仓库根目录运行上面的离线命令。自测覆盖搜索、响应结构、多个工具结果配对、循环上限、日程缺字段和冲突、空档与时区。
+代码使用 Python 3.10+。在仓库根目录运行上面的离线命令。自测覆盖搜索、响应结构、多个工具结果配对、循环上限、日程缺字段和冲突、空档与时区，以及客服路由、检索指标、批量失败和幂等。新增边界用例可直接看 [扩展示例测试](tests/test_extended_examples.py#L14)。
 
 ```powershell
 python -B -m unittest discover -s tests -v
@@ -113,4 +205,6 @@ python -B -m examples.calendar_cli '明天上午10点安排30分钟代码评审'
 | 输出里只有工具请求 | 逐项执行后回传 `function_call_output`，再请求最终回复 |
 | 正确答案存在却答不出来 | 直接看 Top-k 结果和 ID，确认正确资料是否进了上下文 |
 | 模型说创建成功但文件没有变化 | 检查业务分支的真实写入结果和错误路径 |
+| 批量输出顺序乱了或丢了一条 | 给输入分配下标，将每条结果或错误都放回对应位置 |
+| 用户连续确认两次 | 查幂等键和原子状态更新，读回第一次确认后的记录 |
 | 第二题改挂了第一题 | 拿第一题样例跑纯函数，核对原接口的输入输出，再测试第二题的组装 |
