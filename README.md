@@ -1,595 +1,116 @@
-# LLM 与 AI 应用工程面试速查
+# Python 大模型应用笔试代码速查
 
-面试时用 `Ctrl+F` 搜题目里的中英文关键词，例如 `幻觉`、`BM25`、`call_id`、`P95`、`幂等`。每题先给出可以直接复述的答案，再补关键实现细节。
+按题目里的关键词找对应实现。每节给出思路、要写的 Python 函数和可运行示例。示例来自公开资料，使用虚构的 FAQ 和日历数据。考试中能否打开自己的公开仓库、参考或复制预写代码，请以主办方的明确许可为准。
 
-| 面试官问到 | 跳到对应章节 | 可搜索的关键词 |
+| 看到什么题 | 用什么知识点 | 先打开哪段代码 |
 | --- | --- | --- |
-| 模型为什么会这样生成 | [模型基础](#模型基础) | Token、Transformer、Attention、Temperature、幻觉 |
-| 怎么让输出稳定、能被程序消费 | [提示词与模型接口](#提示词与模型接口) | Prompt、Few-shot、Structured Outputs、JSON Schema、Streaming |
-| 怎么把企业文档接进问答 | [RAG 与搜索](#rag-与搜索) | Embedding、Chunking、BM25、HNSW、RRF、Rerank |
-| 怎么让模型调用代码和服务 | [工具调用与 Agent](#工具调用与-agent) | Function Calling、call_id、MCP、State Machine、幂等 |
-| 怎么证明改动让系统变好了 | [评估与测试](#评估与测试) | Recall@k、MRR、nDCG、Faithfulness、LLM-as-a-Judge |
-| 为什么慢、贵、不稳定 | [上线与可靠性](#上线与可靠性) | TTFT、P95、限流、重试、缓存、Observability |
-| 怎么限制工具权限和保护数据 | [安全与权限](#安全与权限) | Prompt Injection、ACL、PII、Tenant、Human-in-the-loop |
-| Python 后端和 SQL 怎么实现 | [Python 后端与数据](#python-后端与数据) | asyncio、FastAPI、pytest、事务、索引、SQL |
-| 什么情况要训练或换模型 | [模型选择与微调](#模型选择与微调) | SFT、LoRA、QLoRA、RLHF、DPO、蒸馏 |
-| 本地模型怎么推理和部署 | [推理与部署](#推理与部署) | Prefill、Decode、KV Cache、vLLM、Batching、量化 |
-| PDF、表格、图片、语音怎么处理 | [多模态与文档](#多模态与文档) | OCR、Layout、Vision、ASR、VAD |
-| 怎么回答实际系统设计题 | [系统设计与原题案例](#系统设计与原题案例) | 企业问答、日程、RunLLM、客服、Text-to-SQL |
+| 给一批资料，返回最相关的几条 | 关键词索引、Top-k、稳定排序 | [A 固定 RAG 与接手已有代码](#a-固定-rag-与接手已有代码) · [search](examples/starter_rag.py#L40) |
+| 第二题要把检索接到现有 `/api/chat`，还要返回来源 ID | 复用第一题函数、依赖注入、兼容响应结构 | [chat](examples/starter_rag.py#L54) · [make_openai_generator](examples/starter_rag.py#L74) |
+| 要让 GPT 决定何时搜、搜什么 | Function Calling、schema、工具分发 | [B 工具调用与 Agentic RAG](#b-工具调用与-agentic-rag) · [工具 schema](examples/rag_tools.py#L12) · [dispatch](examples/rag_tools.py#L33) |
+| API 返回 `function_call`，怎么把结果交回去 | `call_id`、`function_call_output`、保留历史、循环上限 | [ask_with_tools](examples/rag_tools.py#L49) |
+| 自然语言要变成意图、名称、日期和时长 | Structured Outputs、Pydantic、缺失字段追问 | [C 日程助手与业务校验](#c-日程助手与业务校验) · [parse_request](examples/calendar_cli.py#L35) |
+| 时间过去了、约重了、恰好接上一场会议 | 时区、UTC、半开区间、先校验再写 | [resolve_local](examples/calendar_cli.py#L73) · [build_event](examples/calendar_cli.py#L97) · [apply_draft](examples/calendar_cli.py#L181) |
+| 只显示空闲时间，或总结今天的会议 | 工作时间差集、15 分钟缓冲、按本地日期读日历 | [available_slots](examples/calendar_cli.py#L127) · [describe_events](examples/calendar_cli.py#L194) |
+| 没有 API key，或只想先验证业务逻辑 | 假模型、临时 JSON、断言接口和结果 | [运行和自测](#运行和自测) · [测试入口](tests/test_examples.py#L17) |
 
-## 模型基础
+## A 固定 RAG 与接手已有代码
 
-### Token、tokenizer 和上下文窗口是什么？
+**题目**　已有一批服务 FAQ。第一步返回匹配的文档，第二步让模型用这些文档回答，并保留原接口里的 `message` 和 `data_source_ids`。
 
-Token 是模型读写的文本单位，由 tokenizer 把原始文本映射成 token ID。上下文窗口限制同次推理能处理的 token 总量，具体输入和输出上限看模型文档。算预算时把指令、历史、检索内容、工具结果和预留输出一起考虑。用实际 tokenizer 计数，中文、代码和空格的分词方式会因模型而异。
+**怎么想**　先确定样例输入、返回类型和资料 ID。最快的落点是让第一题产出可独立测的 `list[Passage]`。第二题只接上生成和响应组装，仍使用同一个检索函数。这个模式也适用于第一题解析订单、第二题在解析结果上执行业务操作。
 
-### Transformer 中的 Attention 做什么？
+**怎么写**
 
-Attention 用查询 Q 和键 K 的相似度为值 V 分配权重，让每个位置结合其他位置的信息。缩放点积注意力写作 `softmax(QKᵀ / √dₖ) V`。多头注意力用多组投影学习不同的关联。Decoder-only 语言模型使用因果掩码，让生成位置只看之前和当前已知位置。
+1. 找入口。若题目提供 starter repo，先读 `README.md`、`Makefile` 和现有测试，再定位路由及调用链。RunLLM 原题的示例是 `POST /api/chat`，入参含 `message`，响应含 `message`、`data_source_ids`。在实际代码里可先搜路由或返回字段。
+2. 实现检索。[search](examples/starter_rag.py#L40) 把文本转成词或字符片段，按重叠数量打分，用文档 ID 给同分结果固定顺序，只返回正分的前 k 条。
+3. 保住契约。[chat](examples/starter_rag.py#L54) 把查询、检索、生成接起来。没有候选时走固定兜底，省掉模型调用。生成后只接受本轮候选中的来源 ID。ID 校验能排除编造的 ID，答案事实仍要对照原文。
+4. 接模型。[make_openai_generator](examples/starter_rag.py#L74) 用 `responses.parse()` 解析 `message` 和 `data_source_ids`。本地默认使用确定性的 `extractive_demo`，所以可以先验证检索、返回字段和兜底。
 
-### Transformer 为什么需要位置信息？
-
-注意力需要知道 token 的顺序。正弦位置编码、可学习位置编码和 RoPE 都为模型提供位置信息，RoPE 在 Q 与 K 上使用随位置变化的旋转。模型可以接收长输入时，仍应用真实样本检查长距离检索和中间位置的表现。
-
-### Encoder、Decoder 和 Encoder-Decoder 分别适合什么？
-
-Encoder 对输入做双向编码，常用于分类和向量表示。Decoder-only 从已知前缀预测下一个 token，常用于聊天和代码生成。Encoder-Decoder 先编码输入，再以交叉注意力读取输入并生成目标序列，翻译是典型例子。
-
-### LLM 如何生成一句话？
-
-模型对下一个 token 产生 logits，由解码策略选出一个 token，再把它加入前缀重复计算，直到生成停止标记或达到输出上限。自回归生成会把早期选错的内容带到后续步骤。遇到信息抽取、工具参数等需求，可用结构约束和程序校验减少后续错误。
-
-### Temperature、Top-p 和 Top-k 怎么选？
-
-Temperature 缩放 logits，较低时分布通常更集中。Top-p 在累计概率达到阈值的一组候选中采样，Top-k 只保留得分最高的 k 个候选。抽取与分类通常偏向稳定输出，创意任务可以给更宽的采样空间。具体参数看接口支持，用目标样本验证，低温也可能出现波动。
-
-### 什么是幻觉 Hallucination？怎么减少？
-
-模型生成了流畅但缺乏依据或事实错误的内容。闭域问答给它经过权限筛选的证据，要求可核对的引用和证据不足时的回答。计算、库存、日历等实时事实由工具或数据库查询。评估时把检索遗漏、证据使用错误和引用错误分别定位。
-
-### Logprob 能当置信度吗？
-
-Logprob 表示模型在给定前缀下对 token 的对数概率。事实正确性还取决于数据、上下文和任务。需要自动拒答时，用带标签的验证集校准任务级阈值，并考虑检索分数、证据支持度和人审成本。
-
-### 长上下文模型能直接代替检索吗？
-
-短小而稳定的资料可以整体放进上下文。文档规模大、更新频繁、需要逐用户授权或引用时，检索能缩小输入。用同一组问题比较准确率、引用质量、输入 token 和延迟。长文档场景还要单测跨章节推理和关键证据落在中间位置的样本。
-
-### BPE 和 WordPiece 怎么影响分词？
-
-两者都把词拆成更小的子词单元，减少生僻词导致的词表问题。BPE 反复合并高频对，WordPiece 用不同的词表构建准则。实际 token 数还取决于该模型的词表和预处理。同一句话在不同模型里可能占用不同输入预算。
-
-### Cross-Entropy、Perplexity 和任务正确率有什么关系？
-
-语言模型训练常最小化真实下一 token 的负对数概率。Perplexity 是平均负对数似然的指数，越低代表模型对这段文本给出的概率整体越高。比较时应使用相同数据与分词口径；应用是否答对仍用任务评估。
-
-参考 [Attention Is All You Need](https://arxiv.org/abs/1706.03762) · [Lost in the Middle](https://arxiv.org/abs/2307.03172)
-
-## 提示词与模型接口
-
-### 一个可维护的 Prompt 怎么写？
-
-把目标、输入、约束、输出格式和缺失信息时的处理方式写清楚。系统或开发者层定义规则，用户输入和检索资料按数据传入。把提示词当成版本化配置，改动前后用同一批样本做回归。
-
-### Zero-shot、Few-shot 和 Prompt Chaining 怎么选？
-
-任务简单、规则明确时先用 zero-shot。边界难描述或输出风格有代表性时加少量有覆盖度的正反例。可按明确步骤拆解的任务用链式流程，每步都能校验输出，但要计入多次调用的时延。
-
-### Structured Outputs、JSON Mode、Function Calling 怎么选？
-
-| 需求 | 选择 | 应用接下来做什么 |
-| --- | --- | --- |
-| 把自然语言解析成固定字段 | Structured Outputs + JSON Schema | 读取解析对象，检查业务规则 |
-| 接收合法 JSON，兼容旧接口 | JSON Mode | 再做 schema 校验和错误处理 |
-| 让模型选择并请求执行函数 | Function Calling | 验权、校验、执行，将结果返回模型 |
-| 管理两小时内议程或计算金额 | Python 或 SQL | 执行可测试的确定性规则 |
-
-### 用 OpenAI Python SDK 怎么解析结构化输出？
-
-下面是 Responses API 的写法。调用方传入支持该能力的模型名与已初始化的客户端。以日程抽取为例，`str | None` 允许字段为 `null`，方便程序区分未填写的信息。
-
-```python
-from pydantic import BaseModel
-
-class ScheduleRequest(BaseModel):
-    title: str | None
-    date_text: str | None
-    time_text: str | None
-    duration_minutes: int | None
-
-def extract_schedule(client, model, user_text):
-    response = client.responses.parse(
-        model=model,
-        input=user_text,
-        instructions="Extract scheduling fields. Use null for missing information.",
-        text_format=ScheduleRequest,
-    )
-    if response.status != "completed" or response.output_parsed is None:
-        raise ValueError("No usable structured response")
-    return response.output_parsed
+```powershell
+rg -n '/api/chat|data_source_ids|def chat' README.md Makefile server tests
+python -B -m examples.starter_rag 'How do I cancel a booking?'
+python -B -m examples.starter_rag 'volcano'
 ```
 
-API 异常由调用层分类处理。拿到对象后再检查时区、时间是否已过、时长和权限。需要面向用户提示时，区分模型拒绝、未完成、字段缺失和业务冲突。见 [SDK 示例](https://github.com/openai/openai-python/blob/main/examples/responses/structured_outputs.py) · [Structured Outputs 指南](https://developers.openai.com/api/docs/guides/structured-outputs)
+第一条应返回来源 `["cancel"]`。第二条没有候选，来源应是 `[]`。第一行定位命令用于 RunLLM 原仓库，后两行用于本仓库。RunLLM 原版启动说明还涉及专用 API key、Elasticsearch 和 Ollama；本例用自带的三条 FAQ 来展示同一种接口改法。[RunLLM 原题和启动说明](https://github.com/RunLLM/runllm-take-home)
 
-### 字段格式合法，为什么还要校验业务规则？
+## B 工具调用与 Agentic RAG
 
-Schema 约束字段和类型。`duration_minutes` 是整数时，仍需按业务检查它能否为 0、是否在允许范围，以及开始结束时间是否冲突。敏感写操作还要读当前用户权限和最新数据。缺字段就追问，规则失败时给具体原因。
+**题目**　用户问服务条款，GPT 可以自行决定调用 FAQ 搜索工具，应用要读取参数、执行真实检索，并用结果继续生成。
 
-### API 选模型时，响应长度、工具权限和版本怎么固定？
+**怎么想**　把搜索写成普通 Python 函数，再给模型一份工具说明。模型输出的参数交给 Python 校验。搜索返回空列表时，模型可以换较短的关键词。程序控制最大工具轮数，完全没有证据时返回固定兜底。
 
-显式配置可用模型、输出 token 上限、超时、工具清单与结构化 schema。线上记录实际模型版本与能力，能固定版本时先跑回归再升级。超出预算的请求先缩短上下文或拆分任务，截断时保留必要信息和清楚的失败状态。
+**怎么写**
 
-### Streaming 流式输出怎么实现？
-
-后端用 SSE 等方式将模型增量事件推给客户端，客户端按顺序拼接文本并处理完成、失败或取消。记录首 token 延迟与完整响应延迟。工具参数等完整事件再解析，真正写入前先完成校验。连接断开时及时取消上游生成或明确后台任务状态。
-
-### 多轮对话怎么管理上下文和记忆？
-
-短对话保留最近消息和必要工具结果。长对话可用最近窗口、摘要和按需检索，稳定的用户偏好放在可更新的存储里。业务状态由应用持久化，并按会话、用户、租户隔离。摘要也有丢信息的风险，金额、时间、审批状态等直接读原始记录。
-
-### 模型输出不稳定，排查顺序是什么？
-
-固定模型、提示词、采样设置和输入样本，记录失败属于格式、事实、意图、工具选择还是业务规则。优先用结构化输出和代码约束可确定的部分，再调整示例、上下文和模型。用多次重复与回归集衡量稳定性，避免凭单次成功判断。
-
-## RAG 与搜索
-
-### RAG 是什么？完整链路怎么画？
-
-RAG（Retrieval-Augmented Generation）先从外部知识源检索证据，再让模型基于这些证据作答。离线链路是文档采集 → 解析 → 切分 → 索引。在线链路是问题 → 权限过滤与检索 → 可选重排 → 生成 → 引用或拒答。为 chunk 保存来源、版本和页码，回答才能追溯。
-
-### Chunking 怎么选择切分策略？
-
-先沿标题、段落、表格和代码块等语义边界切分。长段可用固定 token 长度和适量重叠，短文本可直接索引。切得太碎会丢上下文，块太长会增加成本并稀释相关证据。根据检索命中率、引用粒度和上下文预算确定大小。
-
-### Embedding 是什么？文档向量和查询向量怎么用？
-
-Embedding 把文本映射成可用于计算相似度的向量。索引和查询应使用同一模型或模型提供的兼容编码器，并采用一致的维度和相似度定义。更换 embedding 模型通常要重建索引，或并行维护旧新两套索引直至切换。
-
-### Cosine、Dot Product、L2 有什么关系？
-
-余弦相似度比较向量夹角，点积也受向量长度影响，L2 距离衡量空间距离。单位向量的点积等于余弦，且 `L2² = 2 - 2·dot`，三者给出等价排序。实际配置按 embedding 模型训练目标和索引支持选择。
-
-### BM25、Dense Retrieval 和 Hybrid Search 怎么选？
-
-BM25 根据词频、词稀有程度和文档长度打分，适合报错码、商品编号和关键术语。向量检索适合同义改写和语义问题。混合检索合并两路候选，用评估集看覆盖率和端到端延迟，短查询、编号和跨语言样本分开统计。
-
-### RRF 是什么？为什么常用于混合检索？
-
-RRF（Reciprocal Rank Fusion）对每个候选累加各路的 `1 / (k + rank)`，缺席的路不加分。它用名次融合不同评分尺度的检索结果。更在意某一路时，可以调候选窗口或使用加权融合，再按任务验证。
-
-### HNSW 和 IVF / IVFFlat 有什么区别？
-
-HNSW 用分层近邻图找候选，通常能拿到较好的查询延迟和召回，代价是索引构建和内存开销。IVF 先把向量分桶，查询只探查部分桶，探查更多桶通常提高召回、增加计算。用真实查询量、过滤条件、更新频率测延迟与召回。
-
-### 向量数据库怎么选？何时用 pgvector？
-
-已经使用 PostgreSQL、数据量中等、需要关联业务表和事务时，pgvector 便于把原始记录、权限和向量放在同一数据库。需要大量索引数据、高吞吐或更独立的检索扩缩容时，再比较专用搜索服务。用过滤后的 Recall@k、P95 和运维成本决定。
-
-### Reranking 重排和向量检索有什么区别？
-
-第一阶段追求快速找到一批候选。重排阶段让交叉编码器等模型同时读取查询与候选内容，再给更细的相关性打分。重排只能排序已召回的候选。若相关文档连候选集都没进入，先改第一阶段召回。
-
-### 什么是 Bi-Encoder 和 Cross-Encoder？
-
-Bi-Encoder 分别计算查询和文档向量，文档向量可预先索引，所以适合大规模召回。Cross-Encoder 联合读取一对查询和文档并打分，能利用更细的词间交互，计算成本也更高，通常用来重排少量候选。
-
-### Top-k 和相似度阈值怎么定？
-
-增加 k 通常有机会提高召回，也会带入更多无关内容和 token。候选召回 k 可以较大，重排后给模型的 k 可以较小。阈值在相关与无关样本上校准。余弦、BM25、重排分数各有刻度，按对应模型和索引单独调。
-
-### Query Rewrite、Multi-query 和 HyDE 什么时候用？
-
-用户问题带指代或上下文时，先改写为可单独检索的问题。多路查询适合查不同叫法或多方面证据，再去重合并。HyDE 用模型生成假设答案来构造检索向量，最终回答仍以实际命中文档为证据。对专有名词或编号保留原始查询作为一路。
-
-### 文档更新、删除与多版本怎么处理？
-
-稳定的 doc ID 和 chunk ID 配合内容哈希，帮助索引任务做到幂等。变更后重建受影响的 chunk 并清理旧版本，删除和权限收回应同步影响检索结果和缓存。用索引版本或别名切换支持回滚，并监控摄取延迟。
-
-### 怎么做可追溯的来源引用？
-
-为每段上下文附上允许引用的文档 ID、页码和版本，生成时要求答案引用这些 ID。服务端核对每个 ID 在本次候选中并且用户可访问，再映射成安全链接。引用有效性和证据是否真的支持结论是两个独立检查项。
-
-### RAG 答错时，怎么迅速定位？
-
-先看期望文档是否存在并被正确索引，然后看权限过滤后是否进 Top-k，再看重排和拼接有没有移除证据，最后核对模型是否正确使用证据。没有答案时单测是否能拒答，避免把召回失败误判为模型能力问题。
-
-参考 [RAG 论文](https://arxiv.org/abs/2005.11401) · [Zoomcamp Agentic RAG](https://github.com/DataTalksClub/llm-zoomcamp/tree/main/01-agentic-rag) · [Zoomcamp 向量检索](https://github.com/DataTalksClub/llm-zoomcamp/tree/main/02-vector-search) · [pgvector](https://github.com/pgvector/pgvector) · [Elasticsearch RRF](https://www.elastic.co/docs/reference/elasticsearch/rest-apis/reciprocal-rank-fusion)
-
-## 工具调用与 Agent
-
-### Function Calling 完整流程是什么？
-
-应用给模型工具名、描述和参数 schema。模型返回零条、一条或多条调用请求。应用按工具名路由，校验参数并执行，将结果回传模型，然后拿回复或继续下一轮。订单、权限和外部操作的真实状态由应用读取并确认。
-
-### Responses API 怎么回传工具结果？call_id 和 id 有什么区别？
-
-在 `response.output` 中逐条找 `type == "function_call"`，按 `name` 路由并解析 `arguments`。续发时保留上下文，例如用 `previous_response_id` 关联前一轮，再传入对应的 `function_call_output`。每条结果必须带相同的 `call_id`，这个字段把结果与工具调用关联起来。`id` 是响应项标识，回传字段用调用对象的 `call_id`。
+1. 声明 [工具 schema](examples/rag_tools.py#L12)。例子用一个只读工具 `search_faq(query)`，把 `query` 标记成必填字符串。真实题里工具名、参数和现有函数对齐。
+2. 实现 [dispatch](examples/rag_tools.py#L33)。检查工具名、`json.loads(call.arguments)` 的类型、字段和长度，再调用 A 节的 [search](examples/starter_rag.py#L40)。对于非法参数返回结构化错误。
+3. 串起 [ask_with_tools](examples/rag_tools.py#L49)。把本轮 `response.output` 追加到历史。对每项 `function_call`，执行 Python 并写入一条结果。同一轮有多个调用时逐个配对。最后允许模型总结，工具轮数由代码限制。
+4. 调试时分别看「模型有没有请求工具」「工具拿到什么」「结果有没有用同一个 `call_id` 回传」。检索为空时直接用相同查询测试 Python 函数，优先确认数据、分词和排序。
 
 ```python
-import json
-
-def tool_output(call, result):
-    return {
+history.extend(response.output)
+for call in calls:
+    history.append({
         "type": "function_call_output",
         "call_id": call.call_id,
-        "output": json.dumps(result, ensure_ascii=False),
-    }
+        "output": json.dumps(dispatch(call), ensure_ascii=False),
+    })
 ```
 
-有多条调用时，为每条都构造结果。续发时带上当前轮需要的指令和工具定义。用完整消息续发时也要保留上一轮输出项。依赖前一步结果的操作按顺序执行。见 [Function Calling 指南](https://developers.openai.com/api/docs/guides/function-calling)
+```powershell
+python -B -m examples.rag_tools 'How do I cancel a booking?'
+```
 
-### 工具 schema 和 description 怎么写？
+离线命令会模拟模型发起一次工具调用，真实执行 Python 检索，再显示命中的 FAQ 和 `[cancel]`。用 `--model` 可以接入真实 Responses API。若 starter code 用 Chat Completions，沿用该接口的消息格式，按 `tool_call_id` 回传。[Zoomcamp Agentic RAG](https://github.com/DataTalksClub/llm-zoomcamp/tree/main/01-agentic-rag) · [2026 第一课作业](https://github.com/DataTalksClub/llm-zoomcamp/blob/main/cohorts/2026/homework/01-agentic-rag/homework.md) · [OpenAI Function Calling](https://developers.openai.com/api/docs/guides/function-calling)
 
-每个工具只表达一个清楚的业务动作。描述里写适用条件、字段含义、单位和关键边界，枚举限制有限选项。支持严格模式时用 schema 约束参数，服务端仍验权、校验业务范围和限制返回字段。给名称容易混淆的工具准备对照样本。
+## C 日程助手与业务校验
 
-### Workflow、Agent 和状态机怎么选？
+**题目**　处理「明天上午 10 点安排 30 分钟代码评审」「总结今天」「明天下午安排评审」，以及外部预约时只显示可用时间。这个示例实现创建、今日总结和空档计算。遇到含糊时间，先追问再写入。
 
-步骤明确、顺序固定的任务适合 Workflow，例如抽取 → 校验 → 写入。步骤取决于实时结果时，可让 Agent 决定下一次工具调用。支付、退款、预约等涉及审批和提交的路径用状态机管权限与转换。应用可以把一小段动态决策嵌入固定流程。
+**怎么想**　拆成两条路径。创建先抽取 `Draft`，再计算与校验，最后写 JSON。总结先查到当天事件，再让模型概括。例子里创建路径只让模型产出字段，真正发生了哪些操作从文件写入结果确认。
 
-### Agent Loop 如何停下来？
+**怎么写**
 
-设置总时限、轮数和调用次数上限。收到最终答复、任务成功、用户取消或触发预算就结束。工具反复失败时终止并返回可解释状态。记录每轮计划、调用结果和终止原因，测试零次调用、多次调用、重复调用和空结果。
-
-### 串行、并行与多 Agent 什么时候用？
-
-多个独立的只读查询可以并发，前后依赖或共享写入要明确排序与约束。单 Agent 搭配工具通常更容易调试。可独立分工、上下文隔离或并行收益能覆盖协调成本时，再考虑多 Agent。给各任务明确输入输出、时间预算和失败汇总规则。
-
-### 工具超时、报错和空结果怎么返回？
-
-记录细分状态，例如 `not_found`、`invalid_input`、`timeout`、`unavailable`。把可供模型处理的简明结果回传，详细堆栈保留在内部日志。只对暂时性错误有限重试，空结果允许换查询或回答证据不足，参数错误让应用或用户修正。
-
-### 工具重试为什么容易重复写？怎样用幂等键？
-
-超时时，服务端可能已经完成写入，只是应答丢失。应用为同一业务请求生成稳定幂等键，数据库用唯一约束保留执行状态和结果。再次收到同一键时返回既有结果或处理中状态。`call_id` 管一轮工具回传关联，业务幂等键要覆盖重试和跨轮重复。
-
-### MCP 是什么？与 Function Calling 怎么配合？
-
-MCP（Model Context Protocol）定义 Host、Client 与 Server 怎么交换工具、资源和提示等能力。Function Calling 是模型请求应用执行哪项工具的接口。应用可把 MCP Server 暴露的工具加入模型可用工具清单，并由代码执行授权、路由和结果回传。见 [MCP 架构](https://modelcontextprotocol.io/docs/learn/architecture)
-
-### 持久化 Agent 状态和断点恢复怎么实现？
-
-存任务 ID、已确认输入、当前状态、已完成工具与其业务幂等键。工作进程重启后先读取已完成结果，再继续未完成步骤。外部写入结果不明时先查询或对账。恢复时重新核实授权、过期信息和审批状态。
-
-### 如何判断 Agent 上线后真的会做事？
-
-给每类任务定义可检查的终态，例如事件确已创建、来源确实可访问。评估工具选择、参数、顺序、调用次数、终态和副作用。日志能回放决策链，涉及外部状态的测试用沙盒或模拟依赖复现。
-
-### ReAct、规划与执行、人工审批各解决什么？
-
-ReAct 一类做法在行动后读取环境结果再决定下一步，适合信息逐步出现的任务。规划与执行适合可以先拆分、再按进度更新的长任务。人工审批用在有外部影响的关键步骤，审批应绑定当前参数与预期影响，参数变更后重新确认。
-
-参考 [Zoomcamp Agentic Loop](https://github.com/DataTalksClub/llm-zoomcamp/blob/main/01-agentic-rag/14-agentic-loop.md) · [Anthropic Building Effective Agents](https://www.anthropic.com/research/building-effective-agents)
-
-## 评估与测试
-
-### RAG 应该评估哪三层？
-
-先评估检索能否取到证据，再评估回答是否相关、正确且得到证据支持，最后评估系统指标和用户任务成败。例如文档命中很好但最终结论错时，优先看上下文拼接、引用与生成提示。主要指标按用户意图、语言和失败类型切片看。
-
-### Hit Rate@k、Recall@k、Precision@k 有什么区别？
-
-Hit Rate@k 看有多少查询在前 k 条里至少命中一条相关文档。Recall@k 看每个查询前 k 条找到的相关文档占已标注相关文档的比例。Precision@k 为前 k 个位置中相关结果的比例。无答案查询单独评估拒答，避免把无相关文档的样本放进 Recall 分母。
-
-### MRR、nDCG 和 MAP 什么时候用？
-
-MRR 对每个查询取第一条相关结果排名的倒数，再取平均，适合找首个正确结果。nDCG 用分级相关性打分并降低后排权重，适合相关程度有差别的多个结果。MAP 汇总各相关结果出现位置上的累计精度，适合有多个二元相关结果的排序。
-
-### Faithfulness、Correctness、Answer Relevance 怎么区分？
-
-Faithfulness 看答案的断言有没有被给定证据支持。Correctness 看结论是否符合事实或参考答案。Relevance 看是否回答了用户问题。过期证据可能让回答有据可查却仍然错误。引用覆盖率与引用准确性也应分别看。
-
-### 怎么做可用的评估数据集和基线？
-
-从真实问题、已知失败和人工补充边界样本构建题集，标注期望行为、参考答案或相关文档 ID。覆盖无答案、缺字段、歧义、多跳和越权请求等。按文档或业务实体切分训练和测试，控制数据泄漏。固定测试集和可复现的基线，保留困难样本做回归。
-
-### LLM-as-a-Judge 什么时候可信？
-
-评分规则写清楚，给标尺和例子，限制评委输出格式。抽样对照人工标注，监控一致率、位置偏差和偏好长答案的问题。成对比较时可交换 A/B 顺序。能直接用代码验的条件，例如 schema、数值、ID 和工具终态，优先程序化验。
-
-### 线上 A/B、离线评估和回归测试怎么配合？
-
-离线集先筛质量回归。线上 A/B 用稳定的用户或会话分桶，并比较完成率、拒答、延迟和成本，设定观察口径及回滚线。罕见高风险场景靠离线和人工审查补覆盖。发布前以相同样本比较候选版本和生产基线。
-
-### 怎么测工具调用和非确定性输出？
-
-用固定模型响应模拟解析成功、调用顺序、超时和重复写入。对真实模型输出断言结构、业务事实和终态，开放文本用 rubric 或多次抽样观察稳定性。分别保留纯函数单测、模拟依赖的集成测和可控的端到端测。
-
-### 怎样证明改动有效，不被总体均值误导？
-
-预先约定主指标和警戒指标。每次改动记录模型、提示词、语料、索引和测试集版本。报告样本数、分层变化和不确定性，逐条复盘新增失败。比如检索平均提高时，还要看报错码、长文档、无答案等子集有没有倒退。
-
-### Agent 与分类抽取各看什么指标？
-
-Agent 看任务成功率、错误副作用、工具名称和参数正确率、成功前的调用次数。分类按任务看准确率、精确率、召回率和 macro-F1，尤其关注类别不平衡。抽取看字段级与整条记录的准确性，日期、金额、标识符先规范化再比对。
-
-参考 [Zoomcamp Evaluation](https://github.com/DataTalksClub/llm-zoomcamp/tree/main/04-evaluation) · [OpenAI 评估设计指南](https://developers.openai.com/api/docs/guides/evaluation-best-practices)
-
-## 上线与可靠性
-
-### LLM 接口慢，先看哪些数字？
-
-分别量队列、检索、重排、工具、模型首 token 和整次响应。TTFT（Time to First Token）关注用户多久看到内容，P95 是 95% 请求能在该值以内完成的延迟。用 trace 定位耗时段，再决定减少调用、缩短生成、并行查询、缓存或换模型。
-
-### 怎么算单次请求成本？
-
-模型费用按输入、缓存命中输入与输出 token 分别乘以对应单价，叠加重排、embedding、数据库、外部工具及重试。跟踪每个成功任务的成本，并单列输入长度、输出长度、模型路由和缓存命中率。
-
-### Prompt Cache、结果缓存和语义缓存有什么区别？
-
-Prompt Cache 复用相同前缀的处理，稳定指令和工具定义通常放前面。结果缓存复用完全匹配请求的历史结果，键可以包含模型、提示词、数据版本和授权范围。语义缓存通过近似相似度复用答案，需要防止意图误匹配、数据过期和跨租户复用。
-
-### 429、5xx、4xx 分别怎么处理？
-
-429 按接口提供的重试信息与额度规划限流。暂时性 5xx 或网络超时可使用有上限的指数退避加随机抖动。参数、认证或权限问题应修复请求或授权。发送写操作前设置幂等保障，避免重试期间重复执行。
-
-### 并发、背压和队列怎么设计？
-
-用并发上限或令牌桶控制下游负载。高峰时使用有限队列、过期时间和明确的拒绝策略。交互请求优先守住延迟，批量 embedding 等后台任务用作业队列。按租户限额，避免一个大客户拖慢其他用户。
-
-### 模型不可用如何降级？
-
-先确定最低可用行为，例如只展示检索到的来源、排队，或转人工。需要备用模型时，验证它支持所需 schema、工具和隐私条件。用熔断避免持续打向故障依赖，恢复时小流量试探。降级结果保持明确的用户可见状态。
-
-### Observability 可观测性应该记什么？
-
-为请求设置 trace ID，串起检索、模型、工具和写入。记录模型与版本、输入输出 token、延迟、错误类型、工具调用次数、检索文档 ID 和任务状态。日志按权限和保留期控制，按需脱敏，敏感输入及凭据走受控采集。
-
-### 怎么发布 Prompt、模型和索引变更？
-
-给三者单独打版本并记录依赖配置。上线前跑固定回归集、小流量 canary 或 shadow 对照，观察质量、成本、延迟和错误。支持回滚版本与切换索引别名，验证索引版本与 embedding 版本匹配。
-
-### 什么时候用异步任务、Webhook 或 SSE？
-
-聊天增量内容可以用 SSE。耗时较长、可稍后获取结果的批处理适合作业队列和轮询状态，或通过 webhook 通知。作业持久化进度、重试和取消状态。Webhook 验签、去重，并尽快应答后把实际处理入队。
-
-### SLI、SLO 和告警怎么定？
-
-SLI 是服务实测指标，例如可用率、P95、任务成功率。SLO 是目标值和时间窗口。用真实流量和业务期望选择指标，以错误预算和趋势触发告警。对账单异常、误写入等影响大的事件单独设阈值。
-
-参考 [OpenAI 延迟优化](https://developers.openai.com/api/docs/guides/latency-optimization) · [Prompt Caching](https://developers.openai.com/api/docs/guides/prompt-caching) · [OpenTelemetry GenAI 语义约定](https://opentelemetry.io/docs/specs/semconv/gen-ai/)
-
-## 安全与权限
-
-### Prompt Injection 提示注入是什么？怎么防？
-
-不可信文本可能试图改变模型指令或诱导工具调用。来源可能是用户、网页、邮件、文档或工具响应。把外部内容按数据传入，应用层对工具使用允许列表、参数校验、授权和高影响操作审批。评估要覆盖间接注入、跨租户读取和敏感写入被拒绝的路径。
-
-### 系统提示词、模型输出和工具权限如何划界？
-
-提示词约束模型的行为，授权由可信应用代码实施。模型可以提出动作和参数，服务端从已登录身份推导租户、角色和资源权限。工具只拿完成动作所需的凭据，服务端返回经过筛选的结果。
-
-### 多租户 RAG 怎样防止数据串租户？
-
-摄取时保存 tenant ID 和文档 ACL。检索时按已认证用户的权限过滤，让禁止访问的内容无法进入模型上下文。走缓存或返回引用时继续执行同等权限约束。权限收回后，让索引、缓存和引用查询都反映新状态。
-
-### 模型返回的命令、HTML、SQL 可以直接用吗？
-
-把模型输出当外部输入处理。渲染 HTML 时转义或清洗，SQL 使用参数绑定与允许的查询结构。让工具只暴露参数受约束的操作，禁用直接执行任意命令的路径。报错也要限制返回字段，避免把隐私或内部配置带回给模型和用户。
-
-### 哪些工具需要 Human-in-the-loop 人工确认？
-
-对外发消息、写日历、付费、退款、删除等操作应根据产品风险设置审批或确认。预览对象、关键参数和影响，确认后再执行。把审批绑定到当前参数、身份和有效期。执行时再验权和检查状态，并保存审计记录。
-
-### PII、密钥和上下文日志怎么处理？
-
-只传实现任务所需数据，对日志、反馈样本和模型输入按用途脱敏。密钥存于专用凭据管理设施，只发给需要的服务。制定上传、加工、检索缓存和日志的保留期，让删除请求能传导到索引和缓存。
-
-### 知识库污染与供应链风险怎么管？
-
-为数据来源和版本建档，限制允许摄取的来源，验证依赖和模型制品，维护异常回滚能力。文档权限、可信级别和出处一起索引。对可写知识库设置审核与审计，以便撤销恶意或错误更新。
-
-### 恶意超长输入、无限 Agent 循环怎么限制？
-
-按用户和租户限制输入大小、并发、token、工具轮数和执行时限。为昂贵工具设独立预算与限流，触顶时返回可解释状态。监控用量突增、重复调用、失败率和跨租户访问拒绝。
-
-参考 [OWASP GenAI 风险清单](https://genai.owasp.org/llm-top-10/)
-
-## Python 后端与数据
-
-### FastAPI 什么情况下用 async def？
-
-使用支持 async 的 HTTP 或数据库客户端等待 I/O 时用 `async def`，并在协程中 `await`。阻塞 SDK 可用同步路由或放到线程池。CPU 密集工作用进程池、独立工作进程或服务。重点是避免阻塞事件循环，并控制线程、连接与并发数量。
-
-### asyncio 的 gather、TaskGroup 和 Semaphore 怎么用？
-
-`gather` 可以并发收集多个结果，结果按传入顺序返回。`TaskGroup` 适合结构化并发，一个任务异常退出时会取消其他相关任务。`Semaphore` 给下游调用限并发。一起设置请求时限和取消语义，任务可能失败时明确是否允许部分结果。
-
-### GIL 会影响什么？线程或进程怎么选？
-
-传统启用 GIL 的 CPython 中，同一解释器的 Python 字节码通常由一个线程执行，纯 Python CPU 任务可用进程并行。I/O 工作可以用线程或 async，部分原生扩展会释放 GIL。是否有 GIL 也取决于 CPython 构建和依赖，面试答题先说明运行时假设。
-
-### HTTP 接口怎么定义请求、响应和错误？
-
-先定 schema 与明确的成功状态。输入不合法常用 400 或框架约定的 422，未认证用 401，已认证但无权限常用 403，资源状态冲突可用 409，依赖不可用可用 503。返回稳定错误码、用户可理解的信息和 trace ID，避免暴露栈信息。
-
-### 事务、隔离级别与并发更新怎么回答？
-
-事务保证一组操作一起提交或回滚。隔离级别决定并发事务能看到哪些变化，业务不变量还要靠唯一约束、排他约束、适当的锁或可串行化事务。先查再写可能竞争，使用数据库能原子执行的条件，并处理冲突或可重试的事务失败。
-
-### 主键、唯一索引、复合索引分别用在哪？
-
-主键标识一条记录。唯一约束常用于外部事件 ID 或幂等键。复合索引按实际过滤与排序设计，例如 `(tenant_id, created_at)` 支持按租户查时间范围。结合 `EXPLAIN` 看扫描和排序开销，同时考虑写入与存储成本。
-
-### 数据库事务之外的外部调用怎么保持一致？
-
-数据库状态和外部服务不能靠本地事务一起提交时，用事务 Outbox 持久化待处理事件，再由消费者重试投递。消费者按业务键幂等处理。外部调用超时后先查远端状态，必要时通过对账或补偿推进到确定结果。
-
-### pytest、Mock 和依赖注入怎么配合？
-
-业务规则放在纯函数里，模型、数据库和时钟通过参数注入。用 pytest 参数化覆盖边界，用 fake 或 mock 固定外部行为，并保留用临时数据库或测试服务的集成测试。断言可观察行为、状态和副作用，接口变更时用合同测试发现兼容问题。
-
-### 如何判断两个日程区间重叠？
-
-将事件视为半开区间 `[start, end)`，先校验 `start < end` 并统一可比较的时区。这样一个事件恰好在另一个结束时开始，可以视为不冲突。
+1. 字段抽取。[parse_request](examples/calendar_cli.py#L35) 定义 `intent / title / day / clock / minutes`，用 `None` 表示缺失。比如「明天下午」没有确切时刻，`clock` 应为 `null`，创建函数会追问。
+2. 确定时间。[resolve_local](examples/calendar_cli.py#L73) 用 IANA 时区解析本地钟点，再转成 UTC。相对日期由 Python 按当前时区算。双重时间或不存在的夏令时钟点会要求换一个明确时间。
+3. 程序校验。[build_event](examples/calendar_cli.py#L97) 检查时长、过去时间和冲突。用半开区间 `[start, end)`，因此 `10:00–10:30` 和 `10:30–11:00` 可以相邻。
+4. 读写与空档。[apply_draft](examples/calendar_cli.py#L181) 路由到总结或创建，验证成功才调用 [save_events](examples/calendar_cli.py#L165)。[describe_events](examples/calendar_cli.py#L194) 用真实事件生成摘要。[available_slots](examples/calendar_cli.py#L127) 从工作日 `09:00–17:00` 扣掉带 15 分钟缓冲的忙碌区间，只返回时间段。
+5. 看失败路径。用同一个文件再提交相同请求会遇到冲突，日程文件保持原样。JSON 写入用临时文件替换，面向单进程演示。多人并发预约需要后端事务、资源锁或排他约束。
 
 ```python
-def overlaps(start_a, end_a, start_b, end_b):
-    return start_a < end_b and start_b < end_a
+if new_start < old_end and old_start < new_end:
+    raise ValueError("That time overlaps an existing event.")
 ```
 
-系统还要处理跨午夜、夏令时和并发预约。已有事件需要前后缓冲时，先扩展已有区间再比较。
+PowerShell 7 或 Bash 中可以把抽取结果直接交给 Python，验证预约规则。
 
-### 怎么实现 Top-k、TTL 缓存和游标分页？
+```powershell
+python -B -m examples.calendar_cli --file calendar-demo.json --draft-json '{"intent":"create","title":"代码评审","day":"tomorrow","clock":"10:00","minutes":30}'
+```
 
-Top-k 可用 `heapq.nlargest`，流式维护大小为 k 的堆通常需 `O(n log k)` 时间和 `O(k)` 空间。TTL 判定用单调时钟，加容量上限；高并发相同 key 可合并请求。游标分页用稳定排序字段加唯一 ID 作游标，保证同一时间戳的多条记录可继续读取。
+公开原题还包含 Google Calendar、网页和 Telegram 接入。替换存储时，复用本例里的字段抽取、时间换算和规则校验。[Studio65 原题](https://github.com/Studio65-AI/interview-assignment) · [OpenAI Structured Outputs](https://developers.openai.com/api/docs/guides/structured-outputs)
 
-参考 [Python asyncio](https://docs.python.org/3/library/asyncio-task.html) · [FastAPI 并发](https://fastapi.tiangolo.com/async/) · [PostgreSQL 范围类型](https://www.postgresql.org/docs/current/rangetypes.html)
+## 运行和自测
 
-## 模型选择与微调
+代码使用 Python 3.10+。在仓库根目录运行上面的离线命令。自测覆盖搜索、响应结构、多个工具结果配对、循环上限、日程缺字段和冲突、空档与时区。
 
-### Prompt、RAG、微调和工具调用怎么选？
+```powershell
+python -B -m unittest discover -s tests -v
+```
 
-| 需要解决的问题 | 首选 |
+接真实 API 时，在环境中设置 `OPENAI_API_KEY`，安装依赖，将示例里的 `MODEL_ID` 换成环境可用且支持工具调用或结构化输出的 GPT 模型名。Windows 的 IANA 时区数据也在依赖表里。
+
+```powershell
+python -m pip install -r requirements.txt
+python -B -m examples.starter_rag 'How do I cancel a booking?' --model MODEL_ID
+python -B -m examples.rag_tools 'How do I cancel a booking?' --model MODEL_ID
+python -B -m examples.calendar_cli '明天上午10点安排30分钟代码评审' --model MODEL_ID --tz Asia/Shanghai --file calendar-demo.json
+```
+
+| 如果卡住 | 优先往哪查 |
 | --- | --- |
-| 任务说明、格式和例子需要更明确 | Prompt 与结构化输出 |
-| 回答需要新知识、私有资料或引用 | RAG |
-| 需要获取实时状态、做计算或执行操作 | Function Calling 加业务代码 |
-| 有足量代表性样本，希望改善稳定行为、语气或领域任务表现 | 先建立基线，再评估 SFT 或 LoRA |
-
-实际系统可组合这些方法。先根据评估定位问题所在的环节，再改动对应层。
-
-### 预训练、继续预训练、SFT 有什么区别？
-
-预训练通过大规模语料学习广泛语言和知识能力。继续预训练用领域语料进一步调整基础分布。SFT（Supervised Fine-Tuning）用带目标输出的示例塑造指令遵循或具体行为。训练前确认数据质量、授权、切分方式与评估基线。
-
-### Full Fine-tuning、LoRA、QLoRA 怎么选？
-
-全量微调更新模型全部或大部分权重，需要更高训练资源。LoRA 冻结基础权重，对目标层训练低秩增量。QLoRA 在训练时对冻结的基础模型做 4-bit 量化并训练适配器，以降低显存。比较目标任务表现、训练成本、部署兼容性和回滚方式。
-
-### RLHF 和 DPO 的常见区别是什么？
-
-典型 RLHF 流程先用人类偏好拟合奖励模型，再借强化学习优化策略。DPO 用同一提示下的优选与次选回答做偏好优化，可以直接用分类式目标训练策略。两者都依赖偏好数据质量，要监控泛化、过度拒绝和长度偏好。
-
-### 什么时候用模型蒸馏 Distillation？
-
-有高质量教师模型、目标任务相对稳定，且需要降低推理成本或延迟时，可用教师输出、概率或特征训练小模型。用独立集检查长尾表现、错误继承、训练数据授权和相同预算下的收益。
-
-### 怎样避免微调数据泄漏和灾难性遗忘？
-
-按用户、时间、文档或任务划分训练和验证集，并去重或检查近重复。用目标领域和通用能力两类基准衡量变更。可调整学习率、样本配比与训练步数，并保留基础模型或旧适配器支持回滚。
-
-### 模型选型要比较哪些维度？
-
-用真实样本比较任务准确性、工具调用、schema 支持、上下文、模型延迟、吞吐与总成本。部署还要看数据保留、许可证、地区可用性和硬件约束。根据任务复杂度做路由时，把多次调用的成本以及错误路由的影响一起测。
-
-参考 [LoRA](https://arxiv.org/abs/2106.09685) · [QLoRA](https://arxiv.org/abs/2305.14314) · [InstructGPT 与 RLHF](https://arxiv.org/abs/2203.02155) · [DPO](https://arxiv.org/abs/2305.18290)
-
-## 推理与部署
-
-### Prefill 和 Decode 有什么区别？
-
-Prefill 处理输入上下文，计算输出第一个 token 所需的状态。Decode 每轮生成下一 token 并更新状态，输出越长需要越多轮。长输入会增加 prefill 成本，长输出通常拉长总响应。测量时分开看 TTFT 和每个输出 token 的耗时。
-
-### KV Cache 为什么能加速？显存怎么算？
-
-推理时缓存各层已处理 token 的 K、V，使后续生成复用它们。粗略估算每条序列的 KV 字节数为 `2 × 层数 × 序列长度 × KV 头数 × 头维度 × 每元素字节数`。再按并发序列求和，并计入权重、激活与运行时缓冲。GQA 等结构用较少 KV 头，可以减少缓存用量。
-
-### vLLM、PagedAttention 和 Continuous Batching 是什么？
-
-vLLM 是推理服务。PagedAttention 用块管理 KV 缓存，减少因为长度变化带来的内存浪费，并支持部分前缀共享。Continuous Batching 在生成步骤之间调度活跃请求，让已完成请求退出、其他等待请求进入。调度要兼顾吞吐、首 token 与长请求公平性。
-
-### 推理量化会带来什么收益和代价？
-
-INT8、INT4 等低比特表示可降低模型权重占用，实际延迟还取决于硬件和内核，精度影响取决于任务和量化方法。权重量化与 KV 缓存量化影响不同内存项。比较显存、吞吐和抽取、数学、代码等关键子集的准确率。
-
-### 什么是 Speculative Decoding 推测解码？
-
-用较小的 draft 模型或其他机制提出多个 token，让目标模型批量验证并接受其中符合条件的前缀。合适的接受与采样算法可以保持目标分布。收益取决于接受率、验证成本和并发负载。
-
-### FlashAttention、Tensor Parallel 和 Pipeline Parallel 各解决什么？
-
-FlashAttention 降低标准注意力实现的内存读写，核心是分块计算。Tensor Parallel 把层内矩阵计算拆到多卡，需要快速通信。Pipeline Parallel 按层分段到多卡，关注流水线空闲和负载平衡。按模型大小、GPU 拓扑、延迟目标与并发量选择。
-
-### MHA、MQA、GQA 对推理有什么影响？
-
-MHA 为每个查询头配独立的 K、V 头。MQA 让所有查询头共享一组 K、V，GQA 则让多组查询头分别共享 K、V。共享能减少 KV 缓存和带宽需求，实际效果取决于模型与推理内核。
-
-### 同一模型用 API、Ollama 或 vLLM，怎么取舍？
-
-托管 API 减少服务运维，按产品要求检查数据约束和调用成本。Ollama 适合本地开发、演示或轻量运行。vLLM 适合需要 GPU 高吞吐和可调调度的部署。用真实输入长度和并发比较性能，并验证接口、模型能力和许可证。
-
-### 推理服务显存不够或尾延迟飙升怎么办？
-
-先记录权重占用、KV 缓存、并发和长短输入分布。可限制单请求上下文与输出、设定按 token 计的队列预算、分离长短任务或使用合适量化。过载时有限排队或拒绝，保护已有请求。压测同时看 P95、吞吐、OOM 和成功率。
-
-参考 [vLLM 文档](https://docs.vllm.ai/en/latest/) · [PagedAttention](https://arxiv.org/abs/2309.06180) · [Speculative Decoding](https://arxiv.org/abs/2211.17192) · [FlashAttention](https://arxiv.org/abs/2205.14135)
-
-## 多模态与文档
-
-### PDF RAG 应该怎样做 OCR 和版面解析？
-
-可搜索 PDF 先提原生文本，扫描页再走 OCR。按阅读顺序解析段落、标题、表格和脚注，保留页码、位置和文档版本。复杂页可让视觉模型辅助解释。抽样检查多栏、跨页和扫描件，并用页码引用定位原文。
-
-### 表格、图像和文本怎样一起检索？
-
-表格保存表头、单位、列和行关系，精确数值计算用结构化查询。图片可用图像 embedding、OCR 文本或描述索引，基于需求组合。检索后把原表、图片区域或文本原段发送给模型，再保留来源引用。
-
-### Vision、OCR 和 CLIP 分别适合什么？
-
-OCR 侧重读取可见字符。视觉模型可以结合布局、图形和文字回答问题。CLIP 类模型把图片与描述映射到可比较空间，常用于图文检索。发票金额等关键字段可用 OCR 或视觉提取加规则校验，并抽样核对原图。
-
-### 语音助手怎么设计实时流程？
-
-常见流程是音频 → VAD 检测语音段 → 流式 ASR 转录 → 对话与工具 → TTS 播放。端到端语音模型也可降低部分链路开销。重点看响应首音延迟、打断、噪声、口音和人名识别，写操作仍按明确状态和用户确认执行。
-
-### 多模态用什么指标评估？
-
-OCR 看关键字段准确率及字符或单词错误率，文档任务看事实和页码引用，图像检索看相关结果召回率。语音还应看转录错误、首音延迟、打断成功率和任务成功率。按扫描质量、布局、语言和噪声分层评估。
-
-参考 [OpenAI Images and Vision](https://developers.openai.com/api/docs/guides/images-vision) · [CLIP](https://arxiv.org/abs/2103.00020)
-
-## 系统设计与原题案例
-
-### 面试官说「设计一个 AI 系统」，怎么组织回答？
-
-先确认使用者、数据规模、更新频率、实时性、权限和目标指标。画出主链路，说明模型和确定性代码各负责哪段。补充数据模型、错误与降级、评估和上线方案。每个技术选择都能落回已知约束，便于回应容量或成本追问。
-
-### 企业知识库问答怎么设计？
-
-离线摄取原文、元数据和 ACL，做增量索引。在线基于身份过滤，混合召回和可选重排，模型用证据回答并引用来源。无证据时明确缺失。评价检索 Recall@k、引用支持度、P95 和数据更新延迟。文档更新、删除或撤权时同步修复索引和缓存。
-
-### 多文档比较和多跳问答怎么办？
-
-先拆出可独立检索的子问题，分别收集证据并去重，再按问题汇总。比较场景用结构化表记录同一维度与版本，缺字段就标缺失。评估每跳证据是否完整、最终合并是否一致，并限制额外模型调用与总延迟。
-
-### Studio65 日程助手题的架构怎么答？
-
-个人助手先做意图解析，分为今日总结、创建日程或继续追问。总结走日历只读查询，按用户本地日期筛选后再生成摘要。创建走字段抽取 → 时区与时间校验 → 冲突检查 → 写入 → 读取结果确认。面向外部的 Telegram 预约入口使用独立权限，只返回可约时间。见 [Studio65 原题](https://github.com/Studio65-AI/interview-assignment)
-
-### 日程里的「明天」「下午」和夏令时怎么处理？
-
-以请求接收时刻和用户 IANA 时区解析相对日期。需要具体时间时追问，夏令时重复或跳过的当地时刻用明确策略或向用户确认。存储绝对时间和来源时区，跨时区展示时转换。处理日视图时用本地当天的起止边界转换成绝对时间。
-
-### 两个人同时约同一时段，怎么防止重复预约？
-
-一条请求重试靠幂等键，不同请求抢同一空档靠并发控制。自管日程时可用数据库范围排他约束，或在事务里对日历锁定后校验再写。调用外部日历时按其能力设计预留、串行化与对账，处理外部写入竞态和状态不明的超时。
-
-### 对外公开「空闲时间」怎样保护隐私？
-
-查询忙碌区间并取工作时间的差集，只返回可约时段。事件标题、与会人、位置留在私有日历。Studio65 题面要求工作日 09:00–17:00，并在已有会议前后各留 15 分钟。最终写入前重新核对空档及权限。见 [Studio65 外部预约模块](https://github.com/Studio65-AI/interview-assignment#part-2-the-public-meeting-booker-telegram-bot) · [Google Calendar Freebusy](https://developers.google.com/workspace/calendar/api/v3/reference/freebusy/query)
-
-### RunLLM 招聘题怎么读入口、定位 RAG 改动？
-
-从 `README.md` 和 `Makefile` 确认启动，再追 `server/` 里的 `POST /api/chat`，对照 `tests/`、`examples/` 和 `data/`。原题示例入参为 `message`，响应给出 `message` 与 `data_source_ids`。追一次请求，找出返回的资料 ID 如何从召回结果进入接口响应。见 [RunLLM 题面与起始代码](https://github.com/RunLLM/runllm-take-home)
-
-### RunLLM 环境跑不起来怎么回答排查思路？
-
-原项目说明要求 RunLLM 提供的 API key，启动脚本会拉起 Elasticsearch 和 Ollama。先看启动日志，分开验证检索、模型客户端和 `/api/chat`。缺专用凭据时，用 mock 或固定响应验证接口契约、搜索排序和来源映射。见 [RunLLM 启动与调试说明](https://github.com/RunLLM/runllm-take-home#development)
-
-### 做客服助手时，退款、知识问答和转人工怎么连接？
-
-先做意图路由。政策问答查知识库并带引用，订单状态查有权限的订单工具，退款走资格校验和确认流程。遇到无证据、超权限或高风险时转人工，并带上已验证的订单信息与处理状态。看问题解决率、人工接管率、错误退款率和客户等待时间。
-
-### Text-to-SQL 或数据分析 Agent 怎么设计？
-
-把预先授权的表、字段、指标口径和示例交给模型。生成查询后用解析器限制语句、表和操作，应用端注入可信的行级授权，使用只读角色、超时和结果行数上限。记录执行和来源，使用执行结果正确率评估，并覆盖名称歧义和越权场景。
-
-### 文档信息抽取系统怎么保证可复核？
-
-文档解析后，用结构化输出提取字段，保留字段对应的原文、页码或坐标。用代码校验日期、金额、单位和字段间关系。冲突或缺失送人工复核，输出可审计的 JSON 记录。用字段准确率、人工复核量和关键字段错误率衡量。
-
-### 简历项目被追问技术取舍，怎么用真实数据回答？
-
-按实际约束、基线、改动和验证结果组织答案。举一条真实失败路径，说明如何定位，随后给可核对的指标、样本量或观察结果。没有量化数据时，清楚说明验证了哪些行为、哪些指标仍缺数据。描述自己实现的部分与团队接口。
-
-参考 [DataTalksClub LLM Zoomcamp](https://github.com/DataTalksClub/llm-zoomcamp) · [课程资源索引](https://datatalksclub.github.io/docs/courses/llm-zoomcamp/resources/) · [Python zoneinfo](https://docs.python.org/3/library/zoneinfo.html) · [iCalendar 规范](https://www.rfc-editor.org/rfc/rfc5545)
+| JSON 或 schema 报错 | 必填字段、可空字段、模型是否支持此 schema |
+| 输出里只有工具请求 | 逐项执行后回传 `function_call_output`，再请求最终回复 |
+| 正确答案存在却答不出来 | 直接看 Top-k 结果和 ID，确认正确资料是否进了上下文 |
+| 模型说创建成功但文件没有变化 | 检查业务分支的真实写入结果和错误路径 |
+| 第二题改挂了第一题 | 拿第一题样例跑纯函数，核对原接口的输入输出，再测试第二题的组装 |
